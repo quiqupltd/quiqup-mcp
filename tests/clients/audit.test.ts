@@ -1,13 +1,10 @@
 /**
- * Dedicated MSW-mocked client test suite for `AuditClient` — the SECOND
- * non-Quiqup-auth client in this server (after Google Places).
+ * Dedicated MSW-mocked client test suite for `AuditClient`.
  *
  * The critical lockdown lives here: the suite asserts that the outbound
- * request carries NO Authorization header at all. This is the structural
- * mirror of `google-places.test.ts`'s "no Authorization header" assertion,
- * which prevents a future "helpfully add a Bearer token" change from
- * silently breaking the upstream contract (source-doc §19 B line 4258 —
- * the Audit service does not understand Clerk session-JWTs).
+ * request carries the caller's Clerk JWT as a Bearer token. Audit rejects
+ * every read without one (sc-30350), so a future "simplification" that
+ * drops the header would break order history for everyone.
  *
  * Per WR-05: AUDIT_BASE_URL AND AUDIT_STAGING_BASE_URL are deleted in
  * beforeEach so a developer with the var set in their shell does not
@@ -46,27 +43,39 @@ afterEach(() => {
 });
 
 describe("AuditClient", () => {
-  it("sends NO Authorization header (auth-exception lockdown)", async () => {
+  it("forwards the caller's JWT as a Bearer token", async () => {
     let capturedHeaders: Headers | null = null;
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         capturedHeaders = request.headers;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
-    const client = new AuditClient();
+    const client = new AuditClient({ jwt: "clerk-session-jwt" });
     await client.request("GET", "/events", {
       query: { "resourceID.eq": "uuid-1" },
     });
 
     expect(capturedHeaders).not.toBeNull();
     const headers = capturedHeaders as unknown as Headers;
-    // Header lookups are case-insensitive in fetch/Headers — assert both
-    // casings as belt-and-braces against a future regression that adds a
-    // Bearer token via a non-canonical header name.
-    expect(headers.get("Authorization")).toBeNull();
-    expect(headers.get("authorization")).toBeNull();
+    expect(headers.get("Authorization")).toBe("Bearer clerk-session-jwt");
+    expect(headers.get("Accept")).toBe("application/json");
+  });
+
+  it("surfaces a 401 from Audit as an AuditError", async () => {
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, () =>
+        HttpResponse.json({ message: "Unauthorized" }, { status: 401 }),
+      ),
+    );
+
+    const client = new AuditClient({ jwt: "expired" });
+    await expect(
+      client.request("GET", "/events", {
+        query: { "resourceID.eq": "uuid-1" },
+      }),
+    ).rejects.toMatchObject({ name: "AuditError", status: 401 });
   });
 
   it("appends resourceID.eq via URLSearchParams with dotted key intact", async () => {
@@ -74,11 +83,11 @@ describe("AuditClient", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         capturedUrl = request.url;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
-    const client = new AuditClient();
+    const client = new AuditClient({ jwt: "test-jwt" });
     const uuid = "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5";
     await client.request("GET", "/events", {
       query: { "resourceID.eq": uuid },
@@ -92,14 +101,18 @@ describe("AuditClient", () => {
 
   it("returns parsed JSON on 200", async () => {
     const stub = {
-      events: [
+      page: 1,
+      last_page: 1,
+      is_last_page: true,
+      total_count: 1,
+      content: [
         {
-          eventID: "evt_1",
-          resourceID: "uuid-1",
-          occurredAt: "2026-05-19T10:00:00Z",
-          actor: { email: "ops@example.com" },
-          action: "update",
-          changes: { address: { from: "old", to: "new" } },
+          id: "evt_1",
+          resource_type: "order",
+          resource_id: "uuid-1",
+          event_type: "order_updated",
+          event_data: { address: { from: "old", to: "new" } },
+          author_email: "ops@example.com",
         },
       ],
     };
@@ -107,7 +120,7 @@ describe("AuditClient", () => {
       http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json(stub)),
     );
 
-    const client = new AuditClient();
+    const client = new AuditClient({ jwt: "test-jwt" });
     const data = await client.request("GET", "/events", {
       query: { "resourceID.eq": "uuid-1" },
     });
@@ -122,7 +135,7 @@ describe("AuditClient", () => {
       ),
     );
 
-    const client = new AuditClient();
+    const client = new AuditClient({ jwt: "test-jwt" });
     let caught: unknown = null;
     try {
       await client.request("GET", "/events", {
@@ -141,11 +154,11 @@ describe("AuditClient", () => {
     server.use(
       http.get("https://localhost.test/events", () => {
         hit = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
-    const client = new AuditClient();
+    const client = new AuditClient({ jwt: "test-jwt" });
     await client.request("GET", "/events", {
       query: { "resourceID.eq": "uuid-1" },
     });
@@ -157,14 +170,35 @@ describe("AuditClient", () => {
     server.use(
       http.get(`${AUDIT_STAGING}/events`, () => {
         hit = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
-    const client = new AuditClient({ environment: "staging" });
+    const client = new AuditClient({ jwt: "test-jwt", environment: "staging" });
     await client.request("GET", "/events", {
       query: { "resourceID.eq": "uuid-1" },
     });
     expect(hit).toBe(true);
+  });
+  it("wires an AbortSignal so a stalled Audit surfaces as a TimeoutError", async () => {
+    const originalFetch = globalThis.fetch;
+    let observedSignal: AbortSignal | undefined;
+    globalThis.fetch = ((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      return Promise.reject(
+        Object.assign(new Error("The operation was aborted due to timeout"), {
+          name: "TimeoutError",
+        }),
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const client = new AuditClient({ jwt: "test-jwt" });
+      await expect(
+        client.request("GET", "/events", { query: { "resourceID.eq": "uuid-1" } }),
+      ).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(observedSignal).toBeInstanceOf(AbortSignal);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
