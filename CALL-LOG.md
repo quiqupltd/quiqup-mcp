@@ -49,27 +49,31 @@ Live platform facts behind round 2: `GET /me` with a non-JWT bearer returns 500 
 
 ---
 
-# Live call log - sc-30350 (`list_order_audit_events` forwards the Clerk bearer)
+# Live call log - sc-30350 / sc-36357 (`list_order_audit_events` forwards the Clerk bearer)
 
 Repo rule (AGENTS.md): the tool now sends `Authorization: Bearer <jwt>` to `audit.staging.quiqup.com` / `audit.quiqup.com`, so it needs a live staging call through `POST /mcp` `tools/call` with a Clerk OAuth at+jwt for a userId with an active Quiqdash staging session.
 
 **Status: PENDING.** The agent preparing this PR has no Clerk session or staging client credentials, and does not mint, request or handle them. A human with a Quiqdash staging login runs the calls below and pastes the results here before merge.
 
-## Pre-check already run (no credentials)
+## Pre-checks already run (no credentials)
 
 | Call | Result |
 |---|---|
-| Anonymous `GET https://audit.staging.quiqup.com/events?resourceID.eq=00000000-0000-4000-8000-000000000000`, 27 Nov 2026 | 200 `{"page":1,"total_count":0,...,"content":[]}` in 0.9 s: staging audit is still in `log` mode (audit#14 not live yet), so an anonymous read still passes there. |
+| Anonymous `GET https://audit.staging.quiqup.com/events?resourceID.eq=00000000-0000-4000-8000-000000000000`, 27 Nov 2026 | 200 `{"page":1,"total_count":0,...,"content":[]}`: staging audit was still in `log` mode then. Superseded by the row below. |
+| Same anonymous call to staging AND production, 17 Dec 2026 | **401 on both** (0.5 s): audit#33 enforces on both stacks. This is why the tool 401s today. |
+
+Response shape (audit `data/ent/rest/openapi.json`, `EventList`): `{ page, last_page, is_last_page, total_count, content: [Event] }`, 100 per page from this tool. "Empty" below means `content: []`.
 
 ## Calls to run (internal staging tenants only)
 
-Local build of this branch (`bun run dev`), Claude/MCP Inspector connected to `http://localhost:3000/mcp` through Clerk OAuth as an internal staging user. Order UUIDs from `get_lastmile_order` / `bulk_orders_lookup` on staging.
+Local build of this branch (`bun run dev`, no Vercel preview exists: the Vercel project has no git link), Claude/MCP Inspector connected to `http://localhost:3000/mcp` through Clerk OAuth as an internal staging user. Order UUIDs from `get_lastmile_order` / `bulk_orders_lookup` on staging. Every call passes `environment: "staging"`.
 
 | # | Caller | Call | Expected |
 |---|---|---|---|
-| 1 | Quiqup staff user | `list_order_audit_events {order_uuid: <staging order>, environment: "staging"}` | 200, non-empty `events` |
-| 2 | Merchant user (internal test account) | own order | 200, that order's events |
-| 3 | Same merchant user | another account's order | 200, empty `events` (once audit enforces) |
-| 4 | Audit logs for calls 1-3 | `auth would reject` absent for these requests | no anonymous-caller log lines from this tool |
+| 0 | Quiqup staff user | any staging order uuid | **200**. Proves audit staging trusts the Clerk instance behind this server's `CLERK_SECRET_KEY`. A tool error "session couldn't be verified" (401) = instance mismatch: STOP and report, do not work around it. |
+| 1 | Merchant user (internal test account) | own order (with known edits) | 200, that order's events in `content`. Empty for an older order can mean audit's `account_id` backfill has not covered it; note it, try a recent order. |
+| 2 | Same merchant user | another account's order | 200, `content: []`: same output as an order with no history; no refusal, no other account's data |
+| 3 | Quiqup staff user | the orders from 1 and 2 | 200, events for both |
+| 4 | No token / bad token | `POST /mcp` with no or an invalid OAuth token | refused at the MCP door (401) before the tool runs; audit logs show no request for that uuid. Mint failure and platform caller: unit tests. |
+| 5 | Audit logs for 0-3 | `auth would reject` absent; requests carry the caller's user id | no anonymous-caller lines from this tool |
 
-Record verbatim request and response per call (mask ids beyond 4 digits, no customer fields), date, acting user and the audit `AUTH_ENFORCE` mode at the time.

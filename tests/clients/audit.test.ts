@@ -48,7 +48,7 @@ describe("AuditClient", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         capturedHeaders = request.headers;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
@@ -83,7 +83,7 @@ describe("AuditClient", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         capturedUrl = request.url;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
@@ -101,14 +101,18 @@ describe("AuditClient", () => {
 
   it("returns parsed JSON on 200", async () => {
     const stub = {
-      events: [
+      page: 1,
+      last_page: 1,
+      is_last_page: true,
+      total_count: 1,
+      content: [
         {
-          eventID: "evt_1",
-          resourceID: "uuid-1",
-          occurredAt: "2026-05-19T10:00:00Z",
-          actor: { email: "ops@example.com" },
-          action: "update",
-          changes: { address: { from: "old", to: "new" } },
+          id: "evt_1",
+          resource_type: "order",
+          resource_id: "uuid-1",
+          event_type: "order_updated",
+          event_data: { address: { from: "old", to: "new" } },
+          author_email: "ops@example.com",
         },
       ],
     };
@@ -150,7 +154,7 @@ describe("AuditClient", () => {
     server.use(
       http.get("https://localhost.test/events", () => {
         hit = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 
@@ -166,7 +170,7 @@ describe("AuditClient", () => {
     server.use(
       http.get(`${AUDIT_STAGING}/events`, () => {
         hit = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json({ page: 1, last_page: 1, is_last_page: true, total_count: 0, content: [] });
       }),
     );
 

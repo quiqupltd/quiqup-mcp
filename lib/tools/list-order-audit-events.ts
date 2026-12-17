@@ -32,55 +32,91 @@ const inputSchema = z.object({
         "Get it from the order details payload's `uuid` field (e.g. " +
         "`get_lastmile_order` response, or `bulk_orders_lookup[].uuid`).",
     ),
+  page: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      "1-based page of events (100 per page). Omit for the first page; " +
+        "request the next page while the response's `is_last_page` is false.",
+    ),
   environment: environmentField,
 });
 
-const outputSchema = z.object({}).passthrough();
+// Audit's GET /events is an entrest list: a page envelope with the rows in
+// `content` (audit data/ent/rest/openapi.json, EventList). passthrough keeps
+// any field Audit adds later.
+const outputSchema = z
+  .object({
+    page: z.number(),
+    last_page: z.number(),
+    is_last_page: z.boolean(),
+    total_count: z.number(),
+    content: z.array(z.object({}).passthrough()),
+  })
+  .passthrough();
+
+/** Audit's maximum page size (openapi `per_page` maximum). */
+const PER_PAGE = 100;
 
 /**
- * The one message for every refusal Audit can give about an order: 401 (token
- * missing or not accepted), 403 (neither staff nor linked to an account) and
- * 404. Deliberately identical across the three, and with no upstream body, no
- * token and no user or account id in it: a different text for "not yours"
- * than for "does not exist" would let a caller probe which order UUIDs exist.
- * Audit already answers another account's order with 200 and an empty
- * `events` list (a row filter), so that case never reaches this path.
+ * Fixed tool-error text per Audit refusal. None of them carries the upstream
+ * body, the status code, the token or any user, account or order id.
+ *
+ * Splitting them is safe: 401, 403 and 400 depend only on the CALLER (token
+ * not verified, no staff role and no linked account, a merchant query with
+ * no resource filter), never on the order. Ownership is decided by Audit's
+ * row filter (rule.FilterAccountRule): another account's order answers 200
+ * with `content: []`, exactly like an order with no history, and that is
+ * passed through unchanged, so the two stay indistinguishable.
  */
-export const NOT_VISIBLE_MESSAGE =
-  "Order not found or not visible to you. Make sure you are signed in as " +
-  "the right account, then check the order UUID. Audit only returns events " +
-  "for orders your account can see (Quiqup staff see all).";
+export const AUDIT_REFUSAL_MESSAGES = {
+  401: "Your session couldn't be verified by the audit service; sign in again and retry.",
+  403: "Your account isn't authorised to read audit history.",
+  400: "The audit service requires a resource filter for this request (an order UUID).",
+  notFound: "Order not found or not visible to you.",
+} as const;
 
-const REFUSAL_STATUSES = new Set([401, 403, 404]);
+function refusalMessage(status: number): string | null {
+  if (status === 401) return AUDIT_REFUSAL_MESSAGES[401];
+  if (status === 403) return AUDIT_REFUSAL_MESSAGES[403];
+  if (status === 400) return AUDIT_REFUSAL_MESSAGES[400];
+  if (status >= 400 && status < 500) return AUDIT_REFUSAL_MESSAGES.notFound;
+  return null;
+}
 
 export const spec: ToolSpec<typeof inputSchema, typeof outputSchema> = {
   name: "list_order_audit_events",
   description:
     "Fetch the field-level audit-event timeline for a Quiqup order. " +
     "Endpoint: GET {AUDIT_BASE_URL}/events?resourceID.eq={orderUuid} " +
-    "(Audit service host — audit.quiqup.com). " +
-    "Returns `{ events: [{ eventID, resourceID, occurredAt, actor, action, changes }] }`. " +
-    "The frontend stores this whole response without parsing — fields beyond " +
-    "the documented set may appear. " +
+    "(Audit service host — audit.quiqup.com), 100 events per page. " +
+    "Returns a page: `{ page, last_page, is_last_page, total_count, content: " +
+    "[{ id, create_time, resource_type, resource_id, event_type, event_data, " +
+    "author_id, author_email, author_name, source, account_id }] }`. When " +
+    "`is_last_page` is false, call again with `page` + 1 for the rest. " +
     "When to use which: for the FIELD-LEVEL audit log (who edited the " +
     "address, when, before/after diff), use this tool. For the " +
     "STATE-TRANSITION timeline (state changes over time with associated " +
     "operator/reasons), use `get_order_history` instead. These are " +
     "different upstream services (Audit vs Quiqup REST) with different " +
     "payload shapes. " +
-    "PII warning: Audit records contain `actor.email`. Surfacing them is " +
+    "PII warning: Audit records contain `author_email`. Surfacing them is " +
     "expected; M6 audit-log redaction handles the at-rest layer. " +
     "Auth posture: the signed-in user's Clerk session token is forwarded to " +
     "Audit as a Bearer token. Audit scopes the result to the caller: Quiqup " +
-    "staff see every order's events, merchants only their own account's, so " +
-    "an order that belongs to someone else returns an empty `events` list. " +
+    "staff see every order's events, merchants only their own account's. An " +
+    "order that belongs to another account comes back as an empty " +
+    "`content` list, the same as an order with no recorded edits; say only " +
+    "that no events are visible, never that the order belongs to someone else. " +
     "Do not pass any `token`, `bearer`, or `jwt` fields — the tool surface " +
     "deliberately has none. " +
-    "Error modes: a 401, 403 or 404 from Audit comes back as one tool " +
-    "error, \"Order not found or not visible to you\" (sign-in not " +
-    "accepted, no staff role or linked account, or no such order: Audit " +
-    "does not say which, and neither does this tool); 5xx → upstream " +
-    "temporarily unavailable, retry once. " +
+    "Error modes (tool error text): 401 → the session could not be verified, " +
+    "the user should sign in again; 403 → the account is not authorised to " +
+    "read audit history (neither Quiqup staff nor linked to an account); " +
+    "400 → a resource filter is required; other 4xx → order not found or not " +
+    "visible; 5xx or timeout → upstream temporarily unavailable, retry once. " +
     'Example: `{ "order_uuid": "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5", "environment": "production" }`.',
   inputSchema,
   outputSchema,
@@ -116,12 +152,18 @@ export const spec: ToolSpec<typeof inputSchema, typeof outputSchema> = {
     let data: unknown;
     try {
       data = await client.request("GET", "/events", {
-        query: { "resourceID.eq": args.order_uuid },
+        query: {
+          "resourceID.eq": args.order_uuid,
+          per_page: PER_PAGE,
+          page: args.page,
+        },
       });
     } catch (err) {
-      if (err instanceof AuditError && REFUSAL_STATUSES.has(err.status)) {
+      const message =
+        err instanceof AuditError ? refusalMessage(err.status) : null;
+      if (message) {
         return {
-          content: [{ type: "text" as const, text: NOT_VISIBLE_MESSAGE }],
+          content: [{ type: "text" as const, text: message }],
           isError: true,
         };
       }

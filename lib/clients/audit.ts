@@ -8,8 +8,11 @@
  *
  * This client used to send NO Authorization header, on the belief that Audit
  * was "public read or service-internal" and "does not speak Clerk
- * session-JWTs". Both were wrong: Audit verifies the same Clerk tokens as
- * Quiqdash (clerk.quiqup.com), and from sc-30350 it requires them on every
+ * session-JWTs". Both were wrong: Audit verifies Clerk session tokens against
+ * its own Clerk instance's JWKS (production: the instance Quiqdash uses,
+ * clerk.quiqup.com; staging: assumed to be the same instance as this
+ * server's CLERK_SECRET_KEY, UNPROVEN until the sc-36357 staging battle's
+ * case 0 returns 200), and from sc-30350 it requires them on every
  * read, scoping merchants to their own account's events and showing Quiqup
  * staff everything. A request without a valid token gets a 401, so do NOT
  * remove the header. The only remaining auth exception in this project is
@@ -23,11 +26,14 @@
  * can translate AuditError → QuiqupHttpError at the tool boundary (the
  * google-places.ts → lookup-google-place.ts handoff is the precedent).
  * 401 = the token is missing or invalid; 403 = the user is neither Quiqup
- * staff nor linked to an account.
+ * staff nor linked to an account; 400 = a merchant query without a
+ * resourceID filter. The tool maps each to a fixed message.
  *
  * Endpoint shape (per source-doc §19 B lines 4258-4263):
- *   GET {AUDIT_BASE_URL}/events?resourceID.eq=<orderUuid>
- *     → { events: [{ eventID, resourceID, occurredAt, actor, action, changes }] }
+ *   GET {AUDIT_BASE_URL}/events?resourceID.eq=<orderUuid>&per_page=<1..100>&page=<n>
+ *     → { page, last_page, is_last_page, total_count, content: [Event] }
+ *   (entrest list, audit data/ent/rest/openapi.json `EventList`; per_page
+ *   defaults to 10 upstream, so callers wanting the whole history page.)
  */
 
 import type { QuiqupEnvironment } from "./quiqup-env";

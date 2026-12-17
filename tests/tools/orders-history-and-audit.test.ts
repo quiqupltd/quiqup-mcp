@@ -258,18 +258,28 @@ describe("get_order_history", () => {
 });
 
 describe("list_order_audit_events", () => {
-  const auditStub = {
-    events: [
-      {
-        eventID: "evt_42",
-        resourceID: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
-        occurredAt: "2026-05-19T10:00:00Z",
-        actor: { email: "editor@example.com" },
-        action: "update",
-        changes: { address: { from: "Old", to: "New" } },
-      },
-    ],
-  };
+  // Audit's real list shape (entrest EventList, audit openapi.json).
+  const page = (content: unknown[], extra: Record<string, unknown> = {}) => ({
+    page: 1,
+    last_page: 1,
+    is_last_page: true,
+    total_count: content.length,
+    content,
+    ...extra,
+  });
+  const auditStub = page([{
+          id: "evt_42",
+          create_time: "2026-05-19T10:00:00Z",
+          update_time: "2026-05-19T10:00:00Z",
+          resource_type: "order",
+          resource_id: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+          event_type: "order_updated",
+          event_data: { address: { from: "Old", to: "New" } },
+          author_id: "user_editor",
+          author_email: "editor@example.com",
+          author_name: "Editor",
+          source: "ex-core-api",
+        }]);
 
   it("happy path returns events[] from Audit", async () => {
     server.use(
@@ -283,7 +293,8 @@ describe("list_order_audit_events", () => {
     });
 
     const text = (result.content[0] as { type: "text"; text: string }).text;
-    expect(text).toContain('"eventID"');
+    expect(text).toContain('"content"');
+    expect(text).toContain('"event_type"');
     expect(text).toContain("evt_42");
   });
 
@@ -292,7 +303,7 @@ describe("list_order_audit_events", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         capturedHeaders = request.headers;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json(page([]));
       }),
     );
 
@@ -315,7 +326,7 @@ describe("list_order_audit_events", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, () => {
         called = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json(page([]));
       }),
     );
     const { getQuiqupReadyJwt } = await import("@/lib/quiqup");
@@ -339,7 +350,7 @@ describe("list_order_audit_events", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         authz = request.headers.get("Authorization");
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json(page([]));
       }),
     );
     const mod = await import("../../lib/tools/list-order-audit-events");
@@ -353,7 +364,7 @@ describe("list_order_audit_events", () => {
 
   it("mints for the effective (impersonated) userId, so the target's scope applies", async () => {
     server.use(
-      http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json({ events: [] })),
+      http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json(page([]))),
     );
     const { getQuiqupReadyJwt } = await import("@/lib/quiqup");
     const mod = await import("../../lib/tools/list-order-audit-events");
@@ -378,7 +389,7 @@ describe("list_order_audit_events", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, () => {
         called = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json(page([]));
       }),
     );
     const mod = await import("../../lib/tools/list-order-audit-events");
@@ -404,7 +415,7 @@ describe("list_order_audit_events", () => {
     server.use(
       http.get("https://audit.staging.quiqup.com/events", () => {
         hit = true;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json(page([]));
       }),
     );
     const mod = await import("../../lib/tools/list-order-audit-events");
@@ -415,8 +426,15 @@ describe("list_order_audit_events", () => {
     expect(hit).toBe(true);
   });
 
-  for (const status of [401, 403, 404]) {
-    it(`maps an Audit ${status} to "not found or not visible", leaking nothing else`, async () => {
+  const refusalCases: Array<[number, string, RegExp]> = [
+    [401, "401", /sign in again/],
+    [403, "403", /isn't authorised to read audit history/],
+    [400, "400", /resource filter/],
+    [404, "notFound", /^Order not found or not visible to you\.$/],
+    [422, "notFound", /^Order not found or not visible to you\.$/],
+  ];
+  for (const [status, key, pattern] of refusalCases) {
+    it(`maps an Audit ${status} to its fixed message, leaking nothing else`, async () => {
       server.use(
         http.get(`${AUDIT_PROD}/events`, () =>
           HttpResponse.json(
@@ -432,29 +450,74 @@ describe("list_order_audit_events", () => {
       });
       expect(result.isError).toBe(true);
       const text = (result.content[0] as { type: "text"; text: string }).text;
-      expect(text).toBe(mod.NOT_VISIBLE_MESSAGE);
-      expect(text).toMatch(/not found or not visible to you/);
-      // Nothing beyond the fixed message: no upstream body, token, or ids
+      expect(text).toBe(
+        mod.AUDIT_REFUSAL_MESSAGES[key as keyof typeof mod.AUDIT_REFUSAL_MESSAGES],
+      );
+      expect(text).toMatch(pattern);
+      // Nothing beyond the fixed message: no upstream body, token, ids, uuid or status
       expect(text).not.toContain("upstream-detail");
       expect(text).not.toContain("test-jwt-for-msw");
       expect(text).not.toContain("user_test");
+      expect(text).not.toContain("6d0c2ad3");
       expect(text).not.toContain(String(status));
     });
   }
 
-  it("a merchant reading another account's order gets Audit's empty list, not an error", async () => {
-    // Audit's tenant policy filters rows: 200 with events: [] (sc-30350).
+  it("a 5xx is not a refusal: it still throws AuditError", async () => {
     server.use(
-      http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json({ events: [] })),
+      http.get(`${AUDIT_PROD}/events`, () =>
+        HttpResponse.json({ error: "boom" }, { status: 503 }),
+      ),
     );
     const mod = await import("../../lib/tools/list-order-audit-events");
-    const result = await mod.spec.handler(auth, {
-      order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
-      environment: "production",
-    });
-    expect(result.isError).toBeUndefined();
-    const text = (result.content[0] as { type: "text"; text: string }).text;
-    expect(JSON.parse(text)).toEqual({ events: [] });
+    await expect(
+      mod.spec.handler(auth, {
+        order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+        environment: "production",
+      }),
+    ).rejects.toBeInstanceOf(AuditError);
+  });
+
+  it("another account's order and an order with no history answer identically (no existence oracle)", async () => {
+    // Audit's FilterAccountRule is a row filter: another account's order is
+    // 200 with content: [] (sc-30350), the same as an order nobody edited.
+    // The tool passes both through unchanged, so their outputs must match.
+    const mine = "11111111-1111-4111-8111-111111111111";
+    const theirs = "22222222-2222-4222-8222-222222222222";
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json(page([]))),
+    );
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    const a = await mod.spec.handler(auth, { order_uuid: mine, environment: "production" });
+    const b = await mod.spec.handler(auth, { order_uuid: theirs, environment: "production" });
+    expect(a.isError).toBeUndefined();
+    expect(b.isError).toBeUndefined();
+    expect(a.content).toEqual(b.content);
+    const text = (a.content[0] as { type: "text"; text: string }).text;
+    expect(JSON.parse(text)).toEqual(page([]));
+  });
+
+  it("asks for Audit's max page size and forwards page when given", async () => {
+    const urls: URL[] = [];
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, ({ request }) => {
+        urls.push(new URL(request.url));
+        return HttpResponse.json(page([]));
+      }),
+    );
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    const uuid = "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5";
+    await mod.spec.handler(auth, { order_uuid: uuid, environment: "production" });
+    await mod.spec.handler(auth, { order_uuid: uuid, page: 3, environment: "production" });
+    expect(urls[0].searchParams.get("per_page")).toBe("100");
+    expect(urls[0].searchParams.has("page")).toBe(false);
+    expect(urls[1].searchParams.get("page")).toBe("3");
+  });
+
+  it("the output schema accepts Audit's real page shape", async () => {
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    expect(mod.spec.outputSchema.safeParse(auditStub).success).toBe(true);
+    expect(mod.spec.outputSchema.safeParse({ events: [] }).success).toBe(false);
   });
 
   it("appends resourceID.eq with the UUID", async () => {
@@ -462,7 +525,7 @@ describe("list_order_audit_events", () => {
     server.use(
       http.get(`${AUDIT_PROD}/events`, ({ request }) => {
         capturedUrl = request.url;
-        return HttpResponse.json({ events: [] });
+        return HttpResponse.json(page([]));
       }),
     );
 
