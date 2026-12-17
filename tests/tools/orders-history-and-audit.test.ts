@@ -429,7 +429,7 @@ describe("list_order_audit_events", () => {
   const refusalCases: Array<[number, string, RegExp]> = [
     [401, "401", /sign in again/],
     [403, "403", /isn't authorised to read audit history/],
-    [400, "400", /resource filter/],
+    [400, "400", /order UUID filter.*last_page/],
     [404, "notFound", /^Order not found or not visible to you\.$/],
     [422, "notFound", /^Order not found or not visible to you\.$/],
   ];

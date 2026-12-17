@@ -74,7 +74,10 @@ const PER_PAGE = 100;
 export const AUDIT_REFUSAL_MESSAGES = {
   401: "Your session couldn't be verified by the audit service; sign in again and retry.",
   403: "Your account isn't authorised to read audit history.",
-  400: "The audit service requires a resource filter for this request (an order UUID).",
+  // Audit answers 400 both for a merchant query without a resource filter
+  // and for `page` past `last_page` (entrest ApplyPagination), and the tool
+  // cannot tell which statelessly, so the text names both.
+  400: "The audit service rejected the request: it needs an order UUID filter, and `page` must not exceed the `last_page` of the first response.",
   notFound: "Order not found or not visible to you.",
 } as const;
 
@@ -115,7 +118,8 @@ export const spec: ToolSpec<typeof inputSchema, typeof outputSchema> = {
     "Error modes (tool error text): 401 → the session could not be verified, " +
     "the user should sign in again; 403 → the account is not authorised to " +
     "read audit history (neither Quiqup staff nor linked to an account); " +
-    "400 → a resource filter is required; other 4xx → order not found or not " +
+    "400 → the request was rejected (missing order filter, or `page` past " +
+    "`last_page`: stop paging); other 4xx → order not found or not " +
     "visible; 5xx or timeout → upstream temporarily unavailable, retry once. " +
     'Example: `{ "order_uuid": "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5", "environment": "production" }`.',
   inputSchema,
