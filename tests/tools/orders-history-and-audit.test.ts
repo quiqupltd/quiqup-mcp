@@ -334,6 +334,129 @@ describe("list_order_audit_events", () => {
     expect(called).toBe(false);
   });
 
+  it("never sends the inbound OAuth token: the Bearer is the minted session JWT", async () => {
+    let authz: string | null = null;
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, ({ request }) => {
+        authz = request.headers.get("Authorization");
+        return HttpResponse.json({ events: [] });
+      }),
+    );
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    await mod.spec.handler(auth, {
+      order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+      environment: "production",
+    });
+    expect(authz).toBe("Bearer test-jwt-for-msw");
+    expect(authz).not.toContain(auth.bearerToken);
+  });
+
+  it("mints for the effective (impersonated) userId, so the target's scope applies", async () => {
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json({ events: [] })),
+    );
+    const { getQuiqupReadyJwt } = await import("@/lib/quiqup");
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    await mod.spec.handler(
+      {
+        ...auth,
+        userId: "user_target",
+        effectiveUserId: "user_target",
+        impersonatedEmail: "merchant@example.com",
+      },
+      {
+        order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+        environment: "production",
+      },
+    );
+    expect(vi.mocked(getQuiqupReadyJwt)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(getQuiqupReadyJwt).mock.calls[0][0]).toBe("user_target");
+  });
+
+  it("refuses a platform-token caller and never calls Audit", async () => {
+    let called = false;
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, () => {
+        called = true;
+        return HttpResponse.json({ events: [] });
+      }),
+    );
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    await expect(
+      mod.spec.handler(
+        {
+          ...auth,
+          userId: "platform:production:001XYZ",
+          platformJwt: "platform-token-secret",
+          platformEnvironment: "production",
+        },
+        {
+          order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+          environment: "production",
+        },
+      ),
+    ).rejects.toThrow(/not available with a platform token/);
+    expect(called).toBe(false);
+  });
+
+  it("calls the staging Audit host for environment: staging", async () => {
+    let hit = false;
+    server.use(
+      http.get("https://audit.staging.quiqup.com/events", () => {
+        hit = true;
+        return HttpResponse.json({ events: [] });
+      }),
+    );
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    await mod.spec.handler(auth, {
+      order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+      environment: "staging",
+    });
+    expect(hit).toBe(true);
+  });
+
+  for (const status of [401, 403, 404]) {
+    it(`maps an Audit ${status} to "not found or not visible", leaking nothing else`, async () => {
+      server.use(
+        http.get(`${AUDIT_PROD}/events`, () =>
+          HttpResponse.json(
+            { message: "upstream-detail-sf-001ABC user_test" },
+            { status },
+          ),
+        ),
+      );
+      const mod = await import("../../lib/tools/list-order-audit-events");
+      const result = await mod.spec.handler(auth, {
+        order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+        environment: "production",
+      });
+      expect(result.isError).toBe(true);
+      const text = (result.content[0] as { type: "text"; text: string }).text;
+      expect(text).toBe(mod.NOT_VISIBLE_MESSAGE);
+      expect(text).toMatch(/not found or not visible to you/);
+      // Nothing beyond the fixed message: no upstream body, token, or ids
+      expect(text).not.toContain("upstream-detail");
+      expect(text).not.toContain("test-jwt-for-msw");
+      expect(text).not.toContain("user_test");
+      expect(text).not.toContain(String(status));
+    });
+  }
+
+  it("a merchant reading another account's order gets Audit's empty list, not an error", async () => {
+    // Audit's tenant policy filters rows: 200 with events: [] (sc-30350).
+    server.use(
+      http.get(`${AUDIT_PROD}/events`, () => HttpResponse.json({ events: [] })),
+    );
+    const mod = await import("../../lib/tools/list-order-audit-events");
+    const result = await mod.spec.handler(auth, {
+      order_uuid: "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5",
+      environment: "production",
+    });
+    expect(result.isError).toBeUndefined();
+    const text = (result.content[0] as { type: "text"; text: string }).text;
+    expect(JSON.parse(text)).toEqual({ events: [] });
+  });
+
   it("appends resourceID.eq with the UUID", async () => {
     let capturedUrl: string | null = null;
     server.use(

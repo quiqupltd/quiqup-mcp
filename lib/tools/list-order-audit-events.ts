@@ -19,8 +19,8 @@
 
 import { z } from "zod";
 import type { ToolSpec } from "./register";
-import { AuditClient } from "@/lib/clients/audit";
-import { jwtFor } from "@/lib/caller-auth";
+import { AuditClient, AuditError } from "@/lib/clients/audit";
+import { isPlatformCaller, jwtFor } from "@/lib/caller-auth";
 import { environmentField } from "@/lib/clients/quiqup-env";
 
 const inputSchema = z.object({
@@ -36,6 +36,22 @@ const inputSchema = z.object({
 });
 
 const outputSchema = z.object({}).passthrough();
+
+/**
+ * The one message for every refusal Audit can give about an order: 401 (token
+ * missing or not accepted), 403 (neither staff nor linked to an account) and
+ * 404. Deliberately identical across the three, and with no upstream body, no
+ * token and no user or account id in it: a different text for "not yours"
+ * than for "does not exist" would let a caller probe which order UUIDs exist.
+ * Audit already answers another account's order with 200 and an empty
+ * `events` list (a row filter), so that case never reaches this path.
+ */
+export const NOT_VISIBLE_MESSAGE =
+  "Order not found or not visible to you. Audit only returns events for " +
+  "orders your account can see (Quiqup staff see all); check the order " +
+  "UUID and that you are signed in as the right account.";
+
+const REFUSAL_STATUSES = new Set([401, 403, 404]);
 
 export const spec: ToolSpec<typeof inputSchema, typeof outputSchema> = {
   name: "list_order_audit_events",
@@ -60,11 +76,11 @@ export const spec: ToolSpec<typeof inputSchema, typeof outputSchema> = {
     "an order that belongs to someone else returns an empty `events` list. " +
     "Do not pass any `token`, `bearer`, or `jwt` fields — the tool surface " +
     "deliberately has none. " +
-    "Error modes: 401 → the session token is missing or invalid (run " +
-    "`whoami_platform` to confirm the JWT resolves); 403 → the user is " +
-    "neither Quiqup staff nor linked to an account; other 4xx → upstream " +
-    "config issue (wrong base URL? AUDIT_BASE_URL env var unset in this " +
-    "environment?); 5xx → upstream temporarily unavailable. " +
+    "Error modes: a 401, 403 or 404 from Audit comes back as one tool " +
+    "error, \"Order not found or not visible to you\" (sign-in not " +
+    "accepted, no staff role or linked account, or no such order: Audit " +
+    "does not say which, and neither does this tool); 5xx → upstream " +
+    "temporarily unavailable, retry once. " +
     'Example: `{ "order_uuid": "6d0c2ad3-4dcf-4e3a-aa72-89e6f6c2a9b5", "environment": "production" }`.',
   inputSchema,
   outputSchema,
@@ -75,20 +91,42 @@ export const spec: ToolSpec<typeof inputSchema, typeof outputSchema> = {
       );
     }
 
-    // Same V3b same-IdP exchange as the other Quiqup-side tools: Audit
-    // verifies the Clerk "default" template token that Quiqdash sends too.
-    // jwtFor is the one place tools resolve their upstream JWT (see
-    // lib/caller-auth.ts); for a Clerk caller it is getQuiqupReadyJwt.
-    // NOTE: this tool is not on the /agent/mcp allowlist. Audit verifies
-    // Clerk tokens only, so a platform-token caller would get a 401 there.
+    // Audit verifies Clerk session tokens only. The tool is not on the
+    // /agent/mcp allowlist today; this refuses a platform-token caller
+    // explicitly in case it is ever added, rather than sending a platform
+    // JWT that Audit would 401.
+    if (isPlatformCaller(auth)) {
+      throw new Error(
+        "list_order_audit_events is not available with a platform token",
+      );
+    }
+
+    // The CALLER'S OWN identity is the credential, never a service token:
+    // jwtFor mints the Clerk "default"-template session JWT for auth.userId
+    // (getQuiqupReadyJwt), the token Quiqdash sends too. Audit derives scope
+    // from it: staff see every order, a merchant only its account's. Under
+    // impersonation auth.userId is already the target, so the target's
+    // scope applies. A mint failure propagates: no token, no request.
     const jwt = await jwtFor(auth, args.environment);
     const client = new AuditClient({ jwt, environment: args.environment });
 
     // Dotted query-key (resourceID.eq) per source-doc §19 B line 4259.
-    // URLSearchParams round-trips the literal `.` intact.
-    const data = await client.request("GET", "/events", {
-      query: { "resourceID.eq": args.order_uuid },
-    });
+    // URLSearchParams round-trips the literal `.` intact. Merchants MUST
+    // filter by resourceID (eq/in) or Audit answers 400.
+    let data: unknown;
+    try {
+      data = await client.request("GET", "/events", {
+        query: { "resourceID.eq": args.order_uuid },
+      });
+    } catch (err) {
+      if (err instanceof AuditError && REFUSAL_STATUSES.has(err.status)) {
+        return {
+          content: [{ type: "text" as const, text: NOT_VISIBLE_MESSAGE }],
+          isError: true,
+        };
+      }
+      throw err;
+    }
 
     return {
       content: [
