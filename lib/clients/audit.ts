@@ -116,6 +116,9 @@ export class AuditClient {
         Accept: "application/json",
         Authorization: `Bearer ${this.opts.jwt}`,
       },
+      // Same 25s budget as QuiqupRestClient: a stalled Audit surfaces as a
+      // labelled TimeoutError instead of hanging the tool call.
+      signal: AbortSignal.timeout(25_000),
     });
 
     if (!res.ok) {

@@ -47,9 +47,9 @@ const outputSchema = z.object({}).passthrough();
  * `events` list (a row filter), so that case never reaches this path.
  */
 export const NOT_VISIBLE_MESSAGE =
-  "Order not found or not visible to you. Audit only returns events for " +
-  "orders your account can see (Quiqup staff see all); check the order " +
-  "UUID and that you are signed in as the right account.";
+  "Order not found or not visible to you. Make sure you are signed in as " +
+  "the right account, then check the order UUID. Audit only returns events " +
+  "for orders your account can see (Quiqup staff see all).";
 
 const REFUSAL_STATUSES = new Set([401, 403, 404]);
 

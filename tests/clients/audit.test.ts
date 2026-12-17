@@ -176,4 +176,25 @@ describe("AuditClient", () => {
     });
     expect(hit).toBe(true);
   });
+  it("wires an AbortSignal so a stalled Audit surfaces as a TimeoutError", async () => {
+    const originalFetch = globalThis.fetch;
+    let observedSignal: AbortSignal | undefined;
+    globalThis.fetch = ((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      return Promise.reject(
+        Object.assign(new Error("The operation was aborted due to timeout"), {
+          name: "TimeoutError",
+        }),
+      );
+    }) as unknown as typeof fetch;
+    try {
+      const client = new AuditClient({ jwt: "test-jwt" });
+      await expect(
+        client.request("GET", "/events", { query: { "resourceID.eq": "uuid-1" } }),
+      ).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(observedSignal).toBeInstanceOf(AbortSignal);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
