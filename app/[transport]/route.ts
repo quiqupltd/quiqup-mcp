@@ -54,6 +54,9 @@ import { spec as updateAccountSpec } from "@/lib/tools/update-account";
 import { spec as decideFeatureFlagsBulkSpec } from "@/lib/tools/decide-feature-flags-bulk";
 import { spec as getReturnSettingsSpec } from "@/lib/tools/get-return-settings";
 import { spec as updateReturnSettingsSpec } from "@/lib/tools/update-return-settings";
+import { spec as listShippingProfilesSpec } from "@/lib/tools/list-shipping-profiles";
+import { spec as createShippingProfileSpec } from "@/lib/tools/create-shipping-profile";
+import { spec as updateShippingProfileSpec } from "@/lib/tools/update-shipping-profile";
 import { spec as createAccountTeamMemberSpec } from "@/lib/tools/create-account-team-member";
 
 // Phase 2: shared integrations surface (INTG-01/03/04/05/06).
@@ -264,6 +267,9 @@ const handler = createMcpHandler(
     registerTool(server, decideFeatureFlagsBulkSpec);
     registerTool(server, getReturnSettingsSpec);
     registerTool(server, updateReturnSettingsSpec);
+    registerTool(server, listShippingProfilesSpec);
+    registerTool(server, createShippingProfileSpec);
+    registerTool(server, updateShippingProfileSpec);
     registerTool(server, createAccountTeamMemberSpec);
 
     // -- Phase 2: shared integrations surface (INTG-01/03/04/05/06) --
